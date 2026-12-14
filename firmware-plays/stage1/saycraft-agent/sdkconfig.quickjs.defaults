@@ -1,0 +1,4 @@
+CONFIG_ESP_MAIN_TASK_STACK_SIZE=16384
+CONFIG_PM_ENABLE=y
+# Keep TLS record encryption off the AES DMA path while audio and display are active.
+# CONFIG_MBEDTLS_HARDWARE_AES is not set

@@ -1,0 +1,25 @@
+[package]
+name = "saycraft-pocket-raster"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+path = "lib.rs"
+crate-type = ["staticlib"]
+
+[dependencies]
+pocketjs-core = { path = "@POCKET_SOURCE@/engine/core" }
+pocket-diorama = { path = "@POCKET_SOURCE@/engine/diorama" }
+pocket-drivers = { path = "@POCKET_SOURCE@/engine/drivers" }
+pocket-raster = { path = "@POCKET_SOURCE@/engine/raster" }
+pocket-render = { path = "@POCKET_SOURCE@/engine/render" }
+pocket-spec = { path = "@POCKET_SOURCE@/engine/spec" }
+
+[profile.release]
+panic = "abort"
+opt-level = 2
+codegen-units = 1
+
+# Xtensa LLVM fails to lower a float constant pool in Diorama at opt-level 2.
+[profile.release.package.pocket-diorama]
+opt-level = 1

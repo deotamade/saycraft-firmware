@@ -1,0 +1,10 @@
+# Bilingual-pair consistency record for README.md (docs/i18n/README.md): per heading
+# section, a hash of its English and Chinese blocks outside code blocks and generated regions.
+# After editing either side, bring the other along and re-record with:
+#   pnpm run verify-translation-pairing --write firmware-plays/sugarat-launcher/components/sugarat_wifi_ui/README.md
+/sdgoods-wi-fi-setup-ui:
+  en: 34316f9d4da3cdef
+  zh: 985da7fc7efd599d
+/sdgoods-wi-fi-setup-ui/success-callback-and-application-screens:
+  en: cf3fce1bf5eca3df
+  zh: 0735c8d507419caf

@@ -1,0 +1,1217 @@
+--- a/main/js_3d.h
++++ b/main/js_3d.h
+@@ -13,6 +13,8 @@
+ typedef struct {
+     unsigned count, vertices, faces;
+     uint32_t background;
++    bool studio[JS_3D_OBJECTS];
++    uint8_t model[JS_3D_OBJECTS]; /* One-based baked model index, zero for app geometry. */
+     js_3d_mesh_t meshes[JS_3D_OBJECTS];
+     js_3d_vec_t vertex[JS_3D_VERTICES];
+     js_3d_face_t face[JS_3D_TRIANGLES];
+@@ -31,9 +33,15 @@
+     js_3d_object_t objects[JS_3D_OBJECTS];
+ } js_3d_pose_t;
+ 
++/** References a built-in solid by name without copying its geometry. */
++bool js_3d_add_model(js_3d_geometry_t *geometry, const char *name);
++
+ /** Appends a unit primitive if it fits the geometry limits. */
+ bool js_3d_add_primitive(js_3d_geometry_t *geometry, js_3d_primitive_t kind);
+ 
++/** Distance that keeps the initial subject inside the viewport at any orbit angle. */
++float js_3d_fit_distance(const js_3d_geometry_t *geometry, const js_3d_pose_t *pose);
++
+ /** Draws a validated pose into a square RGB565 buffer with separate 16-bit depth and transform scratch. */
+ bool js_3d_render(const js_3d_geometry_t *geometry, const js_3d_pose_t *pose, unsigned size,
+                   bool swap, uint16_t *pixels, uint16_t *depth, js_3d_vec_t *scratch);
+--- a/main/js_3d.c
++++ b/main/js_3d.c
+@@ -3,6 +3,7 @@
+ 
+ #include <math.h>
+ #include <string.h>
++#include "model_shading.h"
+ 
+ #define DEGREES 0.01745329252f
+ #define NEAR 0.5f
+@@ -82,6 +83,27 @@
+     return (js_3d_vec_t){v.x * r.cosine.z - v.y * r.sine.z, v.x * r.sine.z + v.y * r.cosine.z, v.z};
+ }
+ 
++float js_3d_fit_distance(const js_3d_geometry_t *g, const js_3d_pose_t *pose)
++{
++    float radius2 = 0;
++    for (unsigned i = 0; i < pose->count; i++) {
++        const js_3d_object_t *item = &pose->objects[i];
++        const js_3d_mesh_t mesh = g->meshes[item->mesh];
++        const unsigned id = g->model[item->mesh];
++        const js_3d_vec_t *vertices = id ? models[id-1].vertices : g->vertex + mesh.first_vertex;
++        const rotation_t r = rotation(item->rotation);
++        for (unsigned j = 0; j < mesh.vertices; j++) {
++            const js_3d_vec_t v = vertices[j];
++            const js_3d_vec_t p = rotate((js_3d_vec_t){
++                v.x * item->scale.x, v.y * item->scale.y, v.z * item->scale.z}, r);
++            const float x = p.x + item->position.x, y = p.y + item->position.y, z = p.z + item->position.z;
++            radius2 = fmaxf(radius2, x*x + y*y + z*z);
++        }
++    }
++    /* Focal length .89, projected radius at most .45 of the viewport. */
++    return fmaxf(2.f, 2.22f * sqrtf(radius2));
++}
++
+ static uint16_t ink(uint32_t rgb, float shade, bool swap)
+ {
+     const unsigned r = ((rgb >> 16) * shade) / 8;
+@@ -99,8 +121,10 @@
+     return e.x * (x - a.x) + e.y * (y - a.y);
+ }
+ 
++typedef struct { int left, right, bottom; } bounds_t;
++
+ static bool triangle(pixel_t a, pixel_t b, pixel_t c, unsigned size,
+-                     uint16_t color, uint16_t *pixels, uint16_t *depth, unsigned *work)
++                     uint16_t color, uint16_t *pixels, uint16_t *depth, unsigned *work, bounds_t *bounds)
+ {
+     edge_t ab = {a.y - b.y, b.x - a.x}, bc = {b.y - c.y, c.x - b.x}, ca = {c.y - a.y, a.x - c.x};
+     const float area = edge(ab, a, c.x, c.y);
+@@ -113,6 +137,11 @@
+     const unsigned cost = (maxx-minx+1) * (maxy-miny+1);
+     if (cost > *work) return false;
+     *work -= cost;
++    if (bounds) {
++        if (minx < bounds->left) bounds->left = minx;
++        if (maxx > bounds->right) bounds->right = maxx;
++        if (maxy > bounds->bottom) bounds->bottom = maxy;
++    }
+ 
+     if (area < 0) {
+         ab = (edge_t){-ab.x,-ab.y};
+@@ -129,7 +158,9 @@
+         float q = (a.q * ea + b.q * eb + c.q * ec) * scale;
+         unsigned at = y * size + minx;
+         for (int x = minx; x <= maxx; x++, at++) {
+-            if (ea >= 0 && eb >= 0 && ec >= 0 && q > depth[at]) {
++            if (ea < 0 || eb < 0 || ec < 0) {
++                if ((ea < 0 && bc.x <= 0) || (eb < 0 && ca.x <= 0) || (ec < 0 && ab.x <= 0)) break;
++            } else if (q > depth[at]) {
+                 depth[at] = (uint16_t)fminf(q, 65535);
+                 pixels[at] = color;
+             }
+@@ -152,7 +183,7 @@
+ }
+ 
+ static bool face(js_3d_vec_t a, js_3d_vec_t b, js_3d_vec_t c, unsigned size, uint32_t rgb,
+-                 bool swap, bool cull, uint16_t *pixels, uint16_t *depth, unsigned *work)
++                 const uint32_t *palette, bool swap, bool cull, uint16_t *pixels, uint16_t *depth, unsigned *work, bounds_t *bounds)
+ {
+     const js_3d_vec_t edges[] = {{b.x-a.x, b.y-a.y, b.z-a.z}, {c.x-a.x, c.y-a.y, c.z-a.z}};
+     const js_3d_vec_t u = edges[0], v = edges[1];
+@@ -160,8 +191,9 @@
+     if (cull && n.x*a.x + n.y*a.y + n.z*a.z >= 0) return true;
+     const float length = sqrtf(n.x*n.x + n.y*n.y + n.z*n.z);
+     if (length < .000001f) return true;
+-    const float shade = .48f + .52f * fabsf((-.45f*n.x + .7f*n.y - .55f*n.z) / length);
+-    const uint16_t color = ink(rgb, shade, swap);
++    const uint16_t color = palette
++        ? ink(studio_color(*palette, rgb, n, 1.f/length), 1, swap)
++        : ink(rgb, .48f + .52f * fabsf((-.45f*n.x + .7f*n.y - .55f*n.z) / length), swap);
+ 
+     const js_3d_vec_t contour[] = {a,b,c,a};
+     js_3d_vec_t clipped[4];
+@@ -178,14 +210,40 @@
+     const pixel_t origin = project(clipped[0], size);
+     for (unsigned i = 1; i + 1 < count; i++)
+         if (!triangle(origin, project(clipped[i], size), project(clipped[i+1], size),
+-                      size, color, pixels, depth, work)) return false;
++                      size, color, pixels, depth, work, bounds)) return false;
+     return true;
+ }
+ 
++/* A soft contact patch for the first studio solid, behind all geometry. */
++static void contact(const bounds_t *b, unsigned size, uint32_t background, bool swap,
++                    uint16_t *pixels, const uint16_t *depth)
++{
++    if (b->right <= b->left || b->bottom >= (int)size-1) return;
++    const int width = b->right-b->left+1;
++    const int rx = width/2+1, ry = width/10+2;
++    const int cx = (b->left+b->right)/2, cy = b->bottom-ry/2;
++    uint16_t ramp[16];
++    for (int i=0; i<16; i++) {
++        const float falloff = (15-i)/15.f;
++        ramp[i] = ink(background, 1.f-.58f*falloff*falloff, swap);
++    }
++    const int sx = 1048576/(rx*rx), sy = 1048576/(ry*ry);
++    for (int y=-ry; y<=ry; y++) {
++        if ((unsigned)(cy+y) >= size) continue;
++        const int row = (cy+y)*size;
++        for (int x=-rx; x<=rx; x++) {
++            if ((unsigned)(cx+x) >= size) continue;
++            const int index = (x*x*sx+y*y*sy)>>16;
++            if (index < 16 && !depth[row+cx+x]) pixels[row+cx+x] = ramp[index];
++        }
++    }
++}
++
+ bool js_3d_render(const js_3d_geometry_t *g, const js_3d_pose_t *pose, unsigned size,
+                   bool swap, uint16_t *pixels, uint16_t *depth, js_3d_vec_t *scratch)
+ {
+     unsigned work = 180000;
++    bounds_t base = {(int)size,-1,-1};
+     const uint16_t background = ink(g->background, 1, swap);
+     for (unsigned i = 0; i < size * size; i++) pixels[i] = background;
+     memset(depth, 0, size * size * sizeof(*depth));
+@@ -194,24 +252,33 @@
+     for (unsigned i = 0; i < pose->count; i++) {
+         const js_3d_object_t *item = &pose->objects[i];
+         const js_3d_mesh_t mesh = g->meshes[item->mesh];
++        static const uint32_t paint = 0x1000000;
++        const unsigned id = g->model[item->mesh];
++        const model_t *model = id ? &models[id-1] : NULL;
++        bounds_t *bounds = !i && (model || g->studio[item->mesh]) ? &base : NULL;
++        const js_3d_vec_t *vertices = model ? model->vertices : g->vertex + mesh.first_vertex;
++        const js_3d_face_t *faces = model ? model->faces : g->face + mesh.first_face;
+         const rotation_t transform = rotation(item->rotation);
++        const js_3d_vec_t origin = rotate(rotate(item->position,yaw),pitch);
++        js_3d_vec_t axes[] = {{item->scale.x,0,0},{0,item->scale.y,0},{0,0,item->scale.z}};
++        for (unsigned k = 0; k < 3; k++)
++            axes[k] = rotate(rotate(rotate(axes[k],transform),yaw),pitch);
+         for (unsigned j = 0; j < mesh.vertices; j++) {
+-            const js_3d_vec_t vertex = g->vertex[mesh.first_vertex + j];
+-            js_3d_vec_t v = rotate((js_3d_vec_t){
+-                vertex.x * item->scale.x, vertex.y * item->scale.y, vertex.z * item->scale.z,
+-            }, transform);
+-            v.x += item->position.x;
+-            v.y += item->position.y;
+-            v.z += item->position.z;
+-            v = rotate(rotate(v,yaw),pitch);
+-            v.z += pose->distance;
+-            scratch[j] = v;
++            const js_3d_vec_t v = vertices[j];
++            scratch[j] = (js_3d_vec_t){
++                origin.x + v.x*axes[0].x + v.y*axes[1].x + v.z*axes[2].x,
++                origin.y + v.x*axes[0].y + v.y*axes[1].y + v.z*axes[2].y,
++                origin.z + pose->distance + v.x*axes[0].z + v.y*axes[1].z + v.z*axes[2].z,
++            };
+         }
+         for (unsigned j = 0; j < mesh.faces; j++) {
+-            const js_3d_face_t f = g->face[mesh.first_face + j];
+-            if (!face(scratch[f.a], scratch[f.b], scratch[f.c], size, item->color, swap, mesh.cull, pixels, depth, &work))
++            const js_3d_face_t f = faces[j];
++            if (!face(scratch[f.a], scratch[f.b], scratch[f.c], size, item->color,
++                      model ? &model->colors[j] : (g->studio[item->mesh] ? &paint : NULL),
++                      swap, mesh.cull, pixels, depth, &work, bounds))
+                 return false;
+         }
+     }
++    contact(&base, size, g->background, swap, pixels, depth);
+     return true;
+ }
+--- a/main/js_runtime.c
++++ b/main/js_runtime.c
+@@ -462,11 +462,20 @@
+     static const char *const primitives[] = {"box", "sphere", "cylinder", "petal", NULL};
+     if (JS_IsString(value)) {
+         const int kind = choice(ctx, value, primitives);
+-        if (kind < 0) return "3D mesh name must be box, sphere, cylinder or petal";
++        if (kind < 0) {
++            char name[32];
++            if (ascii(ctx, value, name, sizeof(name), false) && js_3d_add_model(g, name)) return NULL;
++            return "Unknown 3D mesh; use box, sphere, cylinder, petal, roadster, tulip, kitten, cottage or gift";
++        }
+         return js_3d_add_primitive(g, kind) ? NULL : "3D mesh geometry exceeds the total vertex or triangle budget";
+     }
+     if (!JS_IsObject(value) || JS_IsArray(value))
+         return "3D mesh must be a primitive name or an object with vertices and triangles";
++    JSValue studio = JS_GetPropertyStr(ctx, value, "studio");
++    const bool valid_style = JS_IsUndefined(studio) || JS_IsBool(studio);
++    g->studio[g->count] = JS_IsBool(studio) && JS_ToBool(ctx, studio);
++    JS_FreeValue(ctx, studio);
++    if (!valid_style) return "3D studio must be a boolean";
+     JSValue vertices = JS_GetPropertyStr(ctx, value, "vertices");
+     JSValue triangles = JS_GetPropertyStr(ctx, value, "triangles");
+     unsigned vc = 0, input_faces = 0, fc = 0;
+@@ -513,7 +522,8 @@
+     JS_FreeValue(ctx, triangles);
+     if (failure) return failure;
+     if (!fc) return "3D mesh has no valid triangles after discarding repeated indices";
+-    g->meshes[g->count++] = (js_3d_mesh_t){g->vertices, vc, g->faces, fc, false};
++    g->meshes[g->count] = (js_3d_mesh_t){g->vertices, vc, g->faces, fc, g->studio[g->count]};
++    g->count++;
+     g->vertices += vc;
+     g->faces += fc;
+     return NULL;
+@@ -584,7 +594,7 @@
+     const char *failure = NULL;
+     if (!array_length(ctx, objects, 0, JS_3D_OBJECTS, &pose->count))
+         failure = "scene3d objects must be an array of up to 12 rows";
+-    unsigned triangles = 0;
++    unsigned triangles = 0, custom = 0;
+     for (unsigned i = 0; !failure && i < pose->count; i++) {
+         JSValue row = JS_GetPropertyUint32(ctx, objects, i);
+         js_3d_object_t *item = &pose->objects[i];
+@@ -608,8 +618,9 @@
+             if (width == 9) item->scale.y = item->scale.z = item->scale.x;
+             item->color = rgb;
+             triangles += g->meshes[item->mesh].faces;
+-            if (triangles > JS_3D_TRIANGLES)
+-                failure = "3D frame exceeds 256 triangles counting repeats; use petal or a low-triangle custom mesh";
++            if (!g->model[item->mesh]) custom += g->meshes[item->mesh].faces;
++            if (custom > JS_3D_TRIANGLES || triangles > 512)
++                failure = "3D frame exceeds 512 total or 256 non-baked triangles counting repeats";
+         }
+         JS_FreeValue(ctx, row);
+     }
+--- a/main/scene_mesh.h
++++ b/main/scene_mesh.h
+@@ -6,10 +6,12 @@
+ 
+ typedef struct {
+     lv_obj_t *image;
+-    lv_img_dsc_t source[2];
++    uint32_t background;
+     uint16_t *storage;
+     js_3d_vec_t *vertices;
++    float zoom;
+     unsigned front;
++    unsigned reduced_frames;
+ } scene_mesh_t;
+ 
+ /** Allocates the image and scratch buffers for a 3D app. Its parent owns the image object. */
+@@ -23,3 +25,6 @@
+ 
+ /** Composites the current mesh image into a PocketJS render strip. */
+ void scene_mesh_draw(const scene_mesh_t *mesh, lv_draw_ctx_t *draw);
++
++/** Send the changed rectangle of an unobstructed mesh, reusing the completed raster scratch. */
++bool scene_mesh_present(const scene_mesh_t *mesh);
+--- a/main/scene_mesh.c
++++ b/main/scene_mesh.c
+@@ -1,7 +1,9 @@
+ /* SPDX-License-Identifier: Apache-2.0 */
+ #include "scene_mesh.h"
+ #include "pocket_scene.h"
++#include "sdgoods_lcd.h"
+ 
++#include <math.h>
+ #include <stdlib.h>
+ #include <string.h>
+ 
+@@ -17,7 +19,7 @@
+     if (!mesh->image || lv_obj_has_flag(mesh->image, LV_OBJ_FLAG_HIDDEN)) return;
+     lv_area_t area;
+     lv_obj_get_coords(mesh->image, &area);
+-    pocket_scene_pixels(draw, mesh->storage + mesh->front * DISPLAY_PIXELS, &area);
++    pocket_scene_panel_pixels(draw, mesh->storage + mesh->front * DISPLAY_PIXELS, &area);
+ }
+ 
+ static void paint_mesh(lv_event_t *event)
+@@ -47,6 +49,18 @@
+     free(mesh->vertices);
+ }
+ 
++/* RGB565 channel midpoint in panel byte order. */
++static inline uint16_t midpoint(uint16_t a, uint16_t b)
++{
++    if (a == b) return a;
++#if LV_COLOR_16_SWAP
++    a = __builtin_bswap16(a);
++    b = __builtin_bswap16(b);
++#endif
++    const uint16_t c = (a & b) + (((a ^ b) & 0xf7de) >> 1);
++    return LV_COLOR_16_SWAP ? __builtin_bswap16(c) : c;
++}
++
+ static void upscale(const uint16_t *pixels, uint16_t *output, unsigned side)
+ {
+     unsigned previous = side;
+@@ -62,7 +76,8 @@
+             for (unsigned x = 0; x < SMALL_SIDE; x++) dst[2*x] = dst[2*x+1] = src[x];
+         } else {
+             for (unsigned x = 0; x < JS_3D_SIDE; x += 3, dst += 4) {
+-                dst[0] = dst[1] = src[x];
++                dst[0] = src[x];
++                dst[1] = midpoint(src[x],src[x+1]);
+                 dst[2] = src[x+1];
+                 dst[3] = src[x+2];
+             }
+@@ -78,17 +93,63 @@
+         lv_obj_add_flag(mesh->image, LV_OBJ_FLAG_HIDDEN);
+         return 0;
+     }
++    /* Fix the zoom ratio once so moving parts do not pump the camera. */
++    if (!mesh->zoom) mesh->zoom = fmaxf(.55f, fminf(1.f, js_3d_fit_distance(geometry, pose) / pose->distance));
++    js_3d_pose_t framed = *pose;
++    framed.distance = fmaxf(2.f, pose->distance * mesh->zoom);
++    pose = &framed;
+     const unsigned back = mesh->front ^ 1;
+     uint16_t *output = mesh->storage + back * DISPLAY_PIXELS;
+     uint16_t *pixels = mesh->storage + 2 * DISPLAY_PIXELS, *depth = pixels + PIXELS;
+-    unsigned side = JS_3D_SIDE;
+-    if (!js_3d_render(geometry, pose, side, false, pixels, depth, mesh->vertices)) {
++    /* Avoid retrying the same over-budget view twice on every frame. */
++    unsigned side = mesh->reduced_frames ? SMALL_SIDE : JS_3D_SIDE;
++    if (mesh->reduced_frames) mesh->reduced_frames--;
++    if (!js_3d_render(geometry, pose, side, LV_COLOR_16_SWAP, pixels, depth, mesh->vertices)) {
++        if (side == SMALL_SIDE) return 0;
++        mesh->reduced_frames = 8;
+         side = SMALL_SIDE;
+-        if (!js_3d_render(geometry, pose, side, false, pixels, depth, mesh->vertices))
++        if (!js_3d_render(geometry, pose, side, LV_COLOR_16_SWAP, pixels, depth, mesh->vertices))
+             return 0;
+     }
+     upscale(pixels, output, side);
++    mesh->background = geometry->background;
+     mesh->front = back;
+-    lv_obj_clear_flag(mesh->image, LV_OBJ_FLAG_HIDDEN);
++    if (lv_obj_has_flag(mesh->image, LV_OBJ_FLAG_HIDDEN))
++        lv_obj_clear_flag(mesh->image, LV_OBJ_FLAG_HIDDEN);
+     return side;
+ }
++
++bool scene_mesh_present(const scene_mesh_t *mesh)
++{
++    /* Both frame buffers are in panel order. The row span covers erased pixels too. */
++    const uint16_t *front = mesh->storage + mesh->front * DISPLAY_PIXELS;
++    const uint16_t *last = mesh->storage + (mesh->front ^ 1) * DISPLAY_PIXELS;
++    int x0 = DISPLAY_SIDE, x1 = 0, y0 = DISPLAY_SIDE, y1 = 0;
++    enum { BLOCK = 8 };
++    _Static_assert(DISPLAY_SIDE % BLOCK == 0 && DISPLAY_PIXELS <= PIXELS * 2, "mesh transfer bounds");
++    for (int y = 0; y < DISPLAY_SIDE; y++) {
++        const int row = y * DISPLAY_SIDE;
++        if (!memcmp(front + row, last + row, DISPLAY_SIDE * sizeof(*front))) continue;
++        y0 = LV_MIN(y0, y);
++        y1 = y + 1;
++        for (int x = 0; x < x0; x += BLOCK) {
++            if (memcmp(front + row+x, last + row+x, BLOCK * sizeof(*front))) {
++                x0 = x;
++                break;
++            }
++        }
++        for (int x = DISPLAY_SIDE; x > x1; x -= BLOCK) {
++            if (memcmp(front + row+x-BLOCK, last + row+x-BLOCK, BLOCK * sizeof(*front))) {
++                x1 = x;
++                break;
++            }
++        }
++    }
++    if (y1 <= y0) return true;
++    uint16_t *packed = mesh->storage + 2*DISPLAY_PIXELS;
++    for (int y = y0; y < y1; y++)
++        memcpy(packed + (y-y0)*(x1-x0), front + y*DISPLAY_SIDE+x0, (x1-x0)*sizeof(*front));
++    lv_area_t area;
++    lv_obj_get_coords(mesh->image, &area);
++    return sdgoods_lcd_draw_bitmap_safe(area.x1+x0, area.y1+y0, area.x1+x1, area.y1+y1, packed) == ESP_OK;
++}
+--- a/main/main.c
++++ b/main/main.c
+@@ -28,6 +28,7 @@
+ 
+ #include "board_pins.h"
+ #include "cover_panel.h"
++#include "pocket_scene.h"
+ #include "decide.h"
+ #include "key.h"
+ #include "minimax.h"
+@@ -62,7 +63,7 @@
+     MIN_SAMPLES = 4000,
+     WORKER_STACK_BYTES = 32 * 1024,
+     FRAME_INTERVAL_US = 33333,
+-    ORB_STRIP_ROWS = 24,
++    ORB_STRIP_ROWS = 72,
+     WIFI_POLL_US = 200000,
+     ARC_X = 36,
+     ARC_Y = 10,
+@@ -139,7 +140,8 @@
+ } caption_t;
+ 
+ static const float ARC_RADIUS = 157.0f;
+-static const float LISTENING_RADIUS = 0.76f;
++static const float LISTENING_RADIUS = 0.68f;
++static const float SPEAKING_RADIUS = 0.60f;
+ static const float LISTENING_HEARTBEAT = 0.012f;
+ static const struct { const char *id, *name; } VOICES[] = {
+     { "English_FriendlyPerson", "Friendly" },
+@@ -173,8 +175,11 @@
+ 
+ static sugarat_wifi_t *wifi;
+ static orb_t *orb;
++static bool orb_ready;
++#ifdef SAYCRAFT_ORB_BENCH
+ static uint16_t *framebuffer;
+-static lv_img_dsc_t frame_dsc, cover_dsc;
++static bool reference_frame;
++#endif
+ static lv_obj_t *cover_screen, *cover_image, *cover_panel;
+ static saycraft_panel_t pending_device_panel;
+ static uint16_t *cover_pixels;
+@@ -185,6 +190,7 @@
+ bool saycraft_caption_font_init(void);
+ bool saycraft_voice_font_init(void);
+ static uint8_t *status_arc;
++static bool arc_animated;
+ static lv_obj_t *arc_canvas;
+ static lv_color_t *arc_pixels;
+ static const char *arc_label;
+@@ -314,6 +320,12 @@
+ #ifdef SAYCRAFT_SERVICE_BENCH
+         if (byte == '>' || byte == 'J') {
+ #else
++#ifdef SAYCRAFT_SCENE_REPLAY
++        if (byte == '{' || byte == '|' || byte == '=') {
++            atomic_store(&recorder_bench_command, byte);
++            return true;
++        }
++#endif
+         if (byte == '>' || byte == '!' || byte == '^' || byte == '&' || byte == '*' || byte == '%' || byte == '[' || byte == ']' || byte == '}' || byte == '<' || byte == '+' || byte == '(' || byte == ')' || byte == ':' || byte == ';') {
+ #endif
+             atomic_store(&recorder_bench_command, byte);
+@@ -1030,23 +1042,28 @@
+ #endif
+ }
+ 
++static void paint_cover(lv_event_t *event)
++{
++    lv_area_t area;
++    lv_obj_get_coords(cover_image, &area);
++    if (cover_pixels) pocket_scene_panel_pixels(lv_event_get_draw_ctx(event), cover_pixels, &area);
++}
++
+ static void show_cover(uint16_t *pixels)
+ {
+     if (!cover_screen) {
+         cover_screen = lv_obj_create(NULL);
+         lv_obj_clear_flag(cover_screen, LV_OBJ_FLAG_SCROLLABLE);
+-        cover_image = lv_img_create(cover_screen);
++        cover_image = lv_obj_create(cover_screen);
++        lv_obj_remove_style_all(cover_image);
++        lv_obj_clear_flag(cover_image, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE);
++        lv_obj_set_size(cover_image, 360, 360);
++        lv_obj_add_event_cb(cover_image, paint_cover, LV_EVENT_DRAW_MAIN, NULL);
+         lv_obj_center(cover_image);
+     }
+-    lv_img_cache_invalidate_src(&cover_dsc);
+     free(cover_pixels);
+     cover_pixels = pixels;
+-    cover_dsc = (lv_img_dsc_t){
+-        .header = { .cf = LV_IMG_CF_TRUE_COLOR, .w = 360, .h = 360 },
+-        .data_size = 360 * 360 * sizeof(*cover_pixels),
+-        .data = (const uint8_t *)cover_pixels,
+-    };
+-    lv_img_set_src(cover_image, &cover_dsc);
++    lv_obj_invalidate(cover_image);
+     on_app = true;
+     on_cover = true;
+     listening = false;
+@@ -1303,9 +1320,14 @@
+ 
+ static bool reveal_caption(caption_t *caption, int64_t now)
+ {
++    const size_t shown = caption->writer.shown;
+     const size_t end = saycraft_typewriter_step(&caption->writer, caption->latest.text, now);
+     if (!end) return false;
+     size_t start = end > sizeof(caption->line) - 1 ? end - sizeof(caption->line) + 1 : 0;
++    /* Only append to the visible suffix when the transcript prefix is unchanged. */
++    const size_t kept = strlen(caption->line);
++    if (kept && shown >= kept && shown-kept > start &&
++        !memcmp(caption->line, caption->latest.text + shown-kept, kept)) start = shown-kept;
+     while (((unsigned char)caption->latest.text[start] & 0xc0) == 0x80) start++;
+     memcpy(caption->line, caption->latest.text + start, end - start);
+     caption->line[end - start] = 0;
+@@ -1316,8 +1338,54 @@
+         memmove(caption->line, caption->line + next, strlen(caption->line + next) + 1);
+     }
+     return true;
++}
++
++/* The display task lends one job at a time to the app-lifetime orb worker.
++ * Both tasks finish before LVGL can flush or reuse the strip. */
++typedef struct {
++    lv_area_t area, buffer, clip;
++    uint16_t *pixels;
++    float dt, level;
++    orb_mode_t mode;
++} orb_job_t;
++
++static TaskHandle_t orb_task;
++static bool parallel_paint;
++static SemaphoreHandle_t orb_done;
++static orb_job_t orb_job;
++
++static void simulate_orb(void)
++{
++    orb_update(orb, orb_job.dt, orb_job.mode, orb_job.level);
++    orb_prepare(orb);
++}
++
++static void orb_worker(void *unused)
++{
++    for (;;) {
++        ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
++        if (orb_job.pixels) {
++            lv_draw_ctx_t draw = {
++                .buf = orb_job.pixels, .buf_area = &orb_job.buffer, .clip_area = &orb_job.clip,
++            };
++            pocket_scene_orb(&draw, orb, &orb_job.area);
++        } else {
++            simulate_orb();
++        }
++        xSemaphoreGive(orb_done);
++    }
+ }
+ 
++static void start_orb_worker(void)
++{
++    static StaticSemaphore_t storage;
++    orb_done = xSemaphoreCreateBinaryStatic(&storage);
++    if (xTaskCreatePinnedToCore(orb_worker, "orb", 4096, NULL, 3, &orb_task, 1) != pdPASS) {
++        orb_task = NULL;
++        ESP_LOGW("saycraft", "Orb worker unavailable, rendering on the display task");
++    }
++}
++
+ static void update_status_arc(const char *label, bool animated, const lv_font_t *font,
+                               bool updated, bool immediate, float dt, int64_t now)
+ {
+@@ -1325,23 +1393,67 @@
+         arc_label = label;
+         arc_has_mask = label && build_status_arc(label, animated, font, false);
+     }
++    if (orb_task) xSemaphoreTake(orb_done, portMAX_DELAY);
+     const bool visible = arc_has_mask && arc_label == label &&
+-                         (arc_opacity > 0 || orb_at_size(orb, LISTENING_RADIUS));
++                         (arc_opacity > 0 || orb_radius(orb) <= LISTENING_RADIUS + 0.008f);
+     arc_opacity = fmaxf(0.0f, fminf(255.0f, arc_opacity + (visible ? dt : -dt) * 1100.0f));
+     const size_t phase = (now / 240000) % ARC_PHASES;
+     if (arc_opacity > 0 && status_arc) {
+         const orb_overlay_t arc = {
+             .x = ARC_X, .y = ARC_Y, .w = ARC_W, .h = ARC_H, .opa = (uint8_t)arc_opacity,
+-            .mask = status_arc + phase * ARC_W * ARC_H,
++            .mask = status_arc + (arc_animated ? phase : 0) * ARC_W * ARC_H,
+         };
+         orb_set_status(orb, &arc);
+     } else {
+         orb_set_status(orb, NULL);
++    }
++}
++
++/* The native fill writes black outside the sphere, including the caption background. */
++static void orb_coverage(lv_event_t *event)
++{
++    if (orb_ready) lv_event_set_cover_res(event, LV_COVER_RES_COVER);
++}
++
++static void paint_orb(lv_event_t *event)
++{
++    lv_area_t area;
++    lv_obj_get_coords(orb_image, &area);
++    lv_draw_ctx_t *draw = lv_event_get_draw_ctx(event);
++#ifdef SAYCRAFT_ORB_BENCH
++    if (reference_frame) {
++        pocket_scene_panel_pixels(draw, framebuffer, &area);
++        return;
++    }
++#endif
++    if (!orb_ready) return;
++    const lv_area_t *clip = draw->clip_area;
++    if (!orb_task || !parallel_paint || lv_area_get_height(clip) < 32) {
++        pocket_scene_orb(draw, orb, &area);
++        return;
+     }
++    /* Keep paired scanlines together and give each Rust surface disjoint storage. */
++    const int split = ((clip->y1 + clip->y2 + 1) / 2) & ~1;
++    const lv_area_t *buffer = draw->buf_area;
++    orb_job = (orb_job_t){
++        .area = area, .buffer = *buffer, .clip = *clip,
++        .pixels = (uint16_t *)draw->buf + (split - buffer->y1)*lv_area_get_width(buffer),
++    };
++    orb_job.buffer.y1 = orb_job.clip.y1 = split;
++    xTaskNotifyGive(orb_task);
++    lv_area_t top = *buffer, top_clip = *clip;
++    top.y2 = top_clip.y2 = split - 1;
++    lv_draw_ctx_t upper = {.buf = draw->buf, .buf_area = &top, .clip_area = &top_clip};
++    pocket_scene_orb(&upper, orb, &area);
++    xSemaphoreTake(orb_done, portMAX_DELAY);
+ }
+ 
+ static void render_orb_strips(int first, int end)
+ {
++    orb_ready = true;
++#ifdef SAYCRAFT_ORB_BENCH
++    reference_frame = false;
++#endif
+     /* Current and previous coverage are needed when the orb shrinks at the start of recording. */
+     for (int y = first; y < end; y += ORB_STRIP_ROWS) {
+         const int bottom = y + ORB_STRIP_ROWS < end ? y + ORB_STRIP_ROWS : end;
+@@ -1350,8 +1462,6 @@
+             int left = 0;
+             int right = ORB_SIZE;
+             if (!orb_clip_strip(orb, row, 2, &left, &right)) continue;
+-            orb_fill_rows_paired_stride(orb, framebuffer + row * ORB_SIZE + left,
+-                                        left, row, right, 2, ORB_SIZE);
+             if (left < dirty.x1) dirty.x1 = left;
+             if (right - 1 > dirty.x2) dirty.x2 = right - 1;
+             if (row < dirty.y1) dirty.y1 = row;
+@@ -1466,7 +1576,10 @@
+ 
+ static void draw_orb(void)
+ {
+-    if (on_app || input_blocked()) return;
++    if (on_app) return;
++    const bool blocked = input_blocked();
++    sdgoods_lvgl_fast_loop(!blocked && display_power == DISPLAY_ACTIVE);
++    if (blocked) return;
+     const int64_t now = esp_timer_get_time();
+     update_voice_name(now);
+     bool active = listening;
+@@ -1605,13 +1718,16 @@
+             tint = 0x70cbb3;
+         }
+     }
++#ifdef SAYCRAFT_RENDER_STATS
++    const int64_t caption_start = esp_timer_get_time();
++#endif
+     bool updated = caption && reveal_caption(caption, now);
+     if (caption && caption->line[0]) label = caption->line;
+ #if defined(SAYCRAFT_VOICE_BENCH) && !defined(SAYCRAFT_SERVICE_BENCH)
+     const bool new_caption = caption && label == caption->line && arc_label != label;
+ #endif
+     const bool awaiting_transcript = !benchmarking && phase == PHASE_WORKING && stage == SAYCRAFT_RECOGNIZING;
+-    const bool compact = (active && !reference) || awaiting_transcript || making_app || label || arc_opacity > 0;
++    const bool compact = speaking || (active && !reference) || awaiting_transcript || making_app || label || arc_opacity > 0;
+     const bool idle_look = quiet && idle_text && idle_message >= SAYCRAFT_IDLE_TALK;
+ #if defined(SAYCRAFT_VOICE_BENCH) && !defined(SAYCRAFT_SERVICE_BENCH)
+     static bool was_looking;
+@@ -1621,9 +1737,15 @@
+     }
+ #endif
+     orb_set_idle_look(orb, idle_look);
+-    orb_set_size(orb, compact ? LISTENING_RADIUS : ORB_PARAMS.radius,
+-                 compact && !making_app ? LISTENING_HEARTBEAT : 0.0f);
++    const float compact_radius = speaking ? SPEAKING_RADIUS : LISTENING_RADIUS;
++    orb_set_size(orb, compact ? compact_radius : ORB_PARAMS.radius,
++                 compact && !making_app && !speaking ? LISTENING_HEARTBEAT : 0.0f);
+     orb_set_tint(orb, tint, compact ? 0.8f : 0.0f);
++    /* Keep the decoder runnable during display transfers and avoid per-strip waits. */
++    parallel_paint = !atomic_load(&voice_busy);
++    orb_job = (orb_job_t){.dt = dt, .mode = mode, .level = level};
++    if (orb_task) xTaskNotifyGive(orb_task);
++    else simulate_orb();
+     const bool timed_label = label == elapsed_label;
+     const bool animate_label = !making_app && !caption && !timed_label &&
+                                (connecting || phase == PHASE_WORKING || dwell_until_us);
+@@ -1637,7 +1759,9 @@
+                  caption == &transcript_caption ? "user" : "agent", (now - released_us) / 1000);
+     }
+ #endif
+-    orb_update(orb, dt, mode, level);
++#ifdef SAYCRAFT_RENDER_STATS
++    const int64_t prepared = esp_timer_get_time();
++#endif
+ #if defined(SAYCRAFT_VOICE_BENCH) && !defined(SAYCRAFT_SERVICE_BENCH)
+     static int making_app_audio = -1;
+     const int app_audio_state = making_app ? audio.out_active : -1;
+@@ -1646,9 +1770,9 @@
+                  app_audio_state, orb_at_size(orb, LISTENING_RADIUS), label ? label : "");
+     making_app_audio = app_audio_state;
+ #endif
+-    orb_prepare(orb);
+ #ifdef SAYCRAFT_ORB_BENCH
+     if (reference) {
++        reference_frame = true;
+         orb_fill_reference(orb, framebuffer);
+         lv_obj_invalidate(orb_image);
+     } else
+@@ -1659,7 +1783,45 @@
+ #ifdef SAYCRAFT_ORB_BENCH
+     orb_bench_rendered(esp_timer_get_time() - now);
+ #endif
++#ifdef SAYCRAFT_RENDER_STATS
++    const int64_t refresh_start = esp_timer_get_time();
++#endif
+     if (!reference) lv_refr_now(lv_disp_get_default());
++#ifdef SAYCRAFT_RENDER_STATS
++    static int64_t previous;
++    static unsigned frames, total, peak, sum, late, histogram[201];
++    static unsigned prepare_us, damage_us, refresh_us, speech_frames;
++    const int64_t completed = esp_timer_get_time();
++    if (!previous || !last_frame_us || now - previous > 500000) {
++        prepare_us = damage_us = refresh_us = speech_frames = 0;
++        frames = total = peak = sum = late = 0;
++        memset(histogram, 0, sizeof(histogram));
++    } else {
++        const unsigned gap = (unsigned)(completed - previous);
++        const unsigned bucket = (gap+999)/1000;
++        histogram[LV_MIN(bucket,200)]++;
++        prepare_us += prepared - caption_start;
++        damage_us += refresh_start - prepared;
++        refresh_us += completed - refresh_start;
++        speech_frames += speaking;
++        total += (unsigned)(completed-now);
++        sum += gap;
++        late += gap > 50000;
++        if (gap > peak) peak = gap;
++        if (++frames == 30) {
++            unsigned p95 = 0, count = 0;
++            while (p95 < 200 && (count += histogram[p95]) < 29) p95++;
++            ESP_LOGI("saycraft-orb", "frames=30 fps100=%u p95_ms=%u peak_us=%u draw_us=%u late=%u",
++                     (unsigned)(3000000000ULL/sum), p95, peak, total/frames, late);
++            ESP_LOGI("saycraft-orb", "speech=%u prepare_us=%u damage_us=%u refresh_us=%u",
++                     speech_frames, prepare_us/frames, damage_us/frames, refresh_us/frames);
++            prepare_us = damage_us = refresh_us = speech_frames = 0;
++            frames = total = peak = sum = late = 0;
++            memset(histogram, 0, sizeof(histogram));
++        }
++    }
++    previous = completed;
++#endif
+ }
+ 
+ /* ---- turn ------------------------------------------------------------------------------------- */
+@@ -1910,7 +2072,7 @@
+     notice = NULL;
+     if (orb) {
+         orb_start_at_size(orb, LISTENING_RADIUS);
+-        memset(framebuffer, 0, ORB_SIZE * ORB_SIZE * sizeof(*framebuffer));
++        orb_ready = false;
+     }
+     show_conv();
+     lv_obj_del_async(screen);
+@@ -2079,6 +2241,16 @@
+         return;
+     }
+ #ifdef SAYCRAFT_JS_FIRMWARE
++#ifdef SAYCRAFT_SCENE_REPLAY
++    if (command == '{' || command == '|' || command == '=') {
++        extern const char car[] asm("_binary_roadster_js_start");
++        extern const char mill[] asm("_binary_mill_js_start");
++        extern const char rocket[] asm("_binary_rocket_js_start");
++        if (install_scene(command == '{' ? car : command == '|' ? mill : rocket, NULL))
++            show_app();
++        return;
++    }
++#endif
+     if (command == '>') {
+         extern const char sample_car[] asm("_binary_low_poly_car_js_start");
+         snprintf(lua_stage, SAYCRAFT_SCRIPT_MAX, "%s%s", SAYCRAFT_JS_SOURCE_PREFIX, sample_car);
+@@ -2471,6 +2643,56 @@
+ #endif
+ }
+ 
++/* Cache the upper arc projection independently of label width and font. */
++typedef struct { int16_t u, radial; } arc_sample_t;
++
++static const arc_sample_t *upper_arc(void)
++{
++    static arc_sample_t *map;
++    if (map) return map;
++    map = psram_alloc(ARC_W * ARC_H * sizeof(*map));
++    if (!map) return NULL;
++    for (int y = 0; y < ARC_H; y++) {
++        const float dy = ORB_SIZE * .5f - (ARC_Y + y + .5f);
++        for (int x = 0; x < ARC_W/2; x++) {
++            const float dx = ARC_X + x + .5f - ORB_SIZE * .5f;
++            const arc_sample_t sample = {
++                (int16_t)(atan2f(dx,dy)*ARC_RADIUS*64),
++                (int16_t)((ARC_RADIUS - sqrtf(dx*dx + dy*dy))*64)
++            };
++            map[y*ARC_W+x] = sample;
++            map[y*ARC_W+ARC_W-1-x] = (arc_sample_t){-sample.u, sample.radial};
++        }
++    }
++    return map;
++}
++
++/* The source is white text on black. Convert once and pad the bilinear taps with black. */
++static bool project_caption(const arc_sample_t *map, int width, int height, int line_height)
++{
++    enum { STRIDE = ARC_SOURCE_W + 1 };
++    static uint8_t *ink;
++    if (!ink) ink = psram_alloc(STRIDE * (ARC_SOURCE_H + 1));
++    if (!ink) return false;
++    for (int y = 0; y < height; y++) {
++        for (int x = 0; x < width; x++)
++            ink[y*STRIDE+x] = lv_color_brightness(arc_pixels[y*ARC_SOURCE_W+x]);
++        ink[y*STRIDE+width] = 0;
++    }
++    memset(ink + height*STRIDE, 0, width+1);
++    for (int i = 0; i < ARC_W*ARC_H; i++) {
++        const unsigned v = map[i].radial + line_height*32;
++        const unsigned u = map[i].u + width*32;
++        if (v >= height*64u || u >= width*64u) continue;
++        const uint8_t *src = ink + (v >> 6)*STRIDE + (u >> 6);
++        const unsigned fx = u & 63, fy = v & 63;
++        const unsigned top = src[0]*(64-fx) + src[1]*fx;
++        const unsigned bottom = src[STRIDE]*(64-fx) + src[STRIDE+1]*fx;
++        status_arc[i] = (top*(64-fy) + bottom*fy) >> 12;
++    }
++    return true;
++}
++
+ static float arc_ink(const lv_color_t *pixels, int x, int y)
+ {
+     if (x < 0 || x >= ARC_SOURCE_W || y < 0 || y >= ARC_SOURCE_H) return 0;
+@@ -2507,16 +2729,23 @@
+     const float inner = radius - font->line_height * 0.5f;
+     const float dot_width = fmaxf(1.0f, (label_size.x - title_size.x) / (float)ARC_PHASES);
+ 
+-    memset(status_arc, 0, ARC_PHASES * ARC_W * ARC_H);
++    const arc_sample_t *map = lower ? NULL : upper_arc();
++    arc_animated = animated;
++    const int phases = animated ? ARC_PHASES : 1;
++    memset(status_arc, 0, phases * ARC_W * ARC_H);
++    if (map && !animated && project_caption(map, label_size.x, label_size.y, font->line_height))
++        return true;
+     for (int y = 0; y < ARC_H; y++) {
+         const float dy = lower ? ORB_SIZE * 0.5f - ARC_Y - ARC_H + y + 0.5f :
+                                 ORB_SIZE * 0.5f - (ARC_Y + y + 0.5f);
+         for (int x = 0; x < ARC_W; x++) {
+             const float dx = ARC_X + x + 0.5f - ORB_SIZE * 0.5f;
+-            const float distance = sqrtf(dx * dx + dy * dy);
+-            const float v = lower ? distance - inner : outer - distance;
++            const arc_sample_t *entry = map ? map + y*ARC_W+x : NULL;
++            const float distance = entry ? 0.f : sqrtf(dx * dx + dy * dy);
++            const float v = entry ? entry->radial/64.f + font->line_height*.5f :
++                (lower ? distance - inner : outer - distance);
+             if (v < 0 || v >= label_size.y) continue;
+-            const float u = atan2f(dx, dy) * radius + label_size.x * 0.5f;
++            const float u = (entry ? entry->u/64.f : atan2f(dx, dy) * radius) + label_size.x * 0.5f;
+             if (u < 0 || u >= label_size.x) continue;
+             const int ix = (int)u, iy = (int)v;
+             const float fx = u - ix, fy = v - iy;
+@@ -2524,7 +2753,7 @@
+             const float bottom = arc_ink(arc_pixels, ix, iy + 1) * (1 - fx) + arc_ink(arc_pixels, ix + 1, iy + 1) * fx;
+             const float coverage = top * (1 - fy) + bottom * fy;
+             const int dot = !animated || u < title_size.x ? -1 : (int)((u - title_size.x) / dot_width);
+-            for (int phase = 0; phase < ARC_PHASES; phase++) {
++            for (int phase = 0; phase < phases; phase++) {
+                 const float gain = dot < 0 || dot == phase ? 1.0f : (dot == (phase + 1) % ARC_PHASES ? 0.35f : 0.16f);
+                 status_arc[phase * ARC_W * ARC_H + y * ARC_W + x] = (uint8_t)(coverage * gain);
+             }
+@@ -2540,18 +2769,19 @@
+     lv_obj_add_event_cb(conv, voice_swipe, LV_EVENT_GESTURE, NULL);
+     lv_obj_set_style_bg_color(conv, lv_color_black(), 0);
+     lv_obj_clear_flag(conv, LV_OBJ_FLAG_SCROLLABLE);
++#ifdef SAYCRAFT_ORB_BENCH
+     framebuffer = heap_caps_calloc(ORB_SIZE * ORB_SIZE, sizeof(uint16_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+-    orb = framebuffer ? orb_create(&ORB_PARAMS, orb_texture_start, psram_alloc, heap_caps_free,
+-                                   esp_random())
+-                      : NULL;
++    ESP_ERROR_CHECK(framebuffer ? ESP_OK : ESP_ERR_NO_MEM);
++#endif
++    orb = orb_create(&ORB_PARAMS, orb_texture_start, psram_alloc, heap_caps_free, esp_random());
+     if (orb) {
+-        orb_image = lv_img_create(conv);
+-        frame_dsc.header.cf = LV_IMG_CF_TRUE_COLOR;
+-        frame_dsc.header.w = ORB_SIZE;
+-        frame_dsc.header.h = ORB_SIZE;
+-        frame_dsc.data_size = ORB_SIZE * ORB_SIZE * sizeof(uint16_t);
+-        frame_dsc.data = (const uint8_t *)framebuffer;
+-        lv_img_set_src(orb_image, &frame_dsc);
++        (void)upper_arc();
++        start_orb_worker();
++        orb_image = lv_obj_create(conv);
++        lv_obj_remove_style_all(orb_image);
++        lv_obj_set_size(orb_image, ORB_SIZE, ORB_SIZE);
++        lv_obj_add_event_cb(orb_image, orb_coverage, LV_EVENT_COVER_CHECK, NULL);
++        lv_obj_add_event_cb(orb_image, paint_orb, LV_EVENT_DRAW_MAIN, NULL);
+         lv_obj_clear_flag(orb_image, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE);
+     } else {
+         ESP_LOGE("saycraft", "orb buffers unavailable; voice remains available");
+--- a/main/scene_js.c
++++ b/main/scene_js.c
+@@ -14,7 +14,7 @@
+ #include "scene_canvas.h"
+ #include "pocket_scene.h"
+ #include "scene_mesh.h"
+-#ifdef SAYCRAFT_VOICE_BENCH
++#if defined(SAYCRAFT_VOICE_BENCH) || defined(SAYCRAFT_RENDER_STATS)
+ #include "esp_rom_sys.h"
+ #endif
+ #include "sdgoods_app_shell.h"
+@@ -49,7 +49,11 @@
+     scene_physics_t physics;
+     scene_mesh_t mesh;
+     int64_t next_3d_us;
+-#ifdef SAYCRAFT_VOICE_BENCH
++    lv_point_t orbit_start;
++    bool orbit_pending, dragging, manual;
++    float yaw, pitch, start_yaw, start_pitch;
++    unsigned slow_frames;
++#if defined(SAYCRAFT_VOICE_BENCH) || defined(SAYCRAFT_RENDER_STATS)
+     int64_t swipe_us, last_present_us;
+     js_touch_result_t swipe_kind;
+     uint32_t gap_hist[101], frames_3d, drops_3d, small_3d, gap_total_us, max_gap_us;
+@@ -133,7 +137,8 @@
+     lv_obj_get_coords(app->root, &area);
+     lv_draw_rect_dsc_t rect;
+     lv_draw_rect_dsc_init(&rect);
+-    rect.bg_color = lv_color_hex(palettes[app->painted.theme].bg);
++    const bool show_mesh = app->mesh.image && !lv_obj_has_flag(app->mesh.image, LV_OBJ_FLAG_HIDDEN);
++    rect.bg_color = lv_color_hex(show_mesh ? app->mesh.background : palettes[app->painted.theme].bg);
+     pocket_scene_rect(draw, &rect, &area);
+ }
+ 
+@@ -199,7 +204,12 @@
+     const bool changed_labels = app->painted.label_count != view->label_count ||
+         memcmp(app->painted.labels, view->labels, view->label_count * sizeof(view->labels[0])) != 0;
+     const bool changed_region = memcmp(&app->painted.tap_region, region, sizeof(*region)) != 0;
+-    if (!changed && !changed_labels && !changed_region) return;
++    if (!changed && !changed_labels && !changed_region) {
++        app->painted.pose.visible = view->pose.visible;
++        app->painted.pose.yaw = view->pose.yaw;
++        app->painted.pose.pitch = view->pose.pitch;
++        return;
++    }
+     const bool direct = direct_view(view);
+     const palette_t *colors = &palettes[view->theme];
+     if (changed_region) saycraft_play_box(app->play, 0, &(pocket_play_box_t){
+@@ -265,10 +275,32 @@
+     const js_touch_result_t result = js_touch_update(&app->touch, step, point.x, point.y);
+     if (step == JS_TOUCH_BEGIN) {
+         app->pressed = play_hit(app, point);
++        app->orbit_pending = app->painted.pose.visible && !js_view_has_gesture(app->guest) &&
++            (app->pressed < 0 || app->pressed == JS_VIEW_ITEMS) && point.y > 50 && point.y < 310;
++        app->orbit_start = point;
++        app->dragging = false;
+         if (app->pressed >= 0) strcpy(app->pressed_action, hit_action(app, app->pressed));
+         return;
+     }
++    if (app->orbit_pending && step == JS_TOUCH_MOVE) {
++        const int dx = point.x - app->orbit_start.x, dy = point.y - app->orbit_start.y;
++        if (!app->dragging && dx*dx + dy*dy >= 36) {
++            app->start_yaw = app->painted.pose.yaw;
++            app->start_pitch = app->painted.pose.pitch;
++            app->manual = app->dragging = true;
++        }
++        if (app->dragging) {
++            app->yaw = app->start_yaw - dx * .9f;
++            app->pitch = LV_MAX(-85.f, LV_MIN(85.f, app->start_pitch + dy * .65f));
++        }
++    }
+     if (step == JS_TOUCH_MOVE) return;
++    app->orbit_pending = false;
++    if (app->dragging) {
++        app->dragging = false;
++        app->pressed = -1;
++        return;
++    }
+ 
+     const int pressed = app->pressed;
+     app->pressed = -1;
+@@ -463,7 +495,7 @@
+     return active && active->mesh.image;
+ }
+ 
+-#ifdef SAYCRAFT_VOICE_BENCH
++#if defined(SAYCRAFT_VOICE_BENCH) || defined(SAYCRAFT_RENDER_STATS)
+ static void measure_3d(app_t *app, int64_t start, int64_t parsed, int64_t rasterized, unsigned side)
+ {
+     lv_disp_draw_buf_t *buf = lv_disp_get_draw_buf(lv_disp_get_default());
+@@ -515,7 +547,7 @@
+     const bool mesh = scene_has_3d();
+     const int64_t start = mesh ? esp_timer_get_time() : 0;
+     if (mesh) {
+-        enum { FRAME_US = 1000000 / 24 };
++        enum { FRAME_US = 1000000 / 30 };
+         if (sdgoods_app_shell_menu_is_open() || sdgoods_power_is_suspended()) return true;
+         if (start < active->next_3d_us) return true;
+         if (start - active->next_3d_us >= FRAME_US) active->next_3d_us = start;
+@@ -556,12 +588,18 @@
+             }
+         }
+     }
++#endif
++#if defined(SAYCRAFT_VOICE_BENCH) || defined(SAYCRAFT_RENDER_STATS)
+     const int64_t parsed = mesh ? esp_timer_get_time() : 0;
+ #endif
+     const bool was_direct = direct_view(&active->painted);
+     const bool was_mesh_visible = active->mesh.image && !lv_obj_has_flag(active->mesh.image, LV_OBJ_FLAG_HIDDEN);
++    if (active->manual) {
++        view->pose.yaw = active->yaw;
++        view->pose.pitch = active->pitch;
++    }
+     const unsigned mesh_side = mesh ? scene_mesh_paint(&active->mesh, js_view_geometry(active->guest), &view->pose) : 0;
+-#ifdef SAYCRAFT_VOICE_BENCH
++#if defined(SAYCRAFT_VOICE_BENCH) || defined(SAYCRAFT_RENDER_STATS)
+     const int64_t rasterized = mesh ? esp_timer_get_time() : 0;
+     if (view->pose.visible && !mesh_side) active->drops_3d++;
+ #endif
+@@ -593,15 +631,22 @@
+     lv_area_t damage = {1, 1, 0, 0};
+     scene_canvas_update(&active->canvas, view, elapsed_ms, motion, direct ? &damage : NULL);
+     scene_physics_update(&active->physics, &view->physics, elapsed_ms, motion, direct ? &damage : NULL);
++    const bool layers_dirty = damage.x1 <= damage.x2 && damage.y1 <= damage.y2;
+     const bool mesh_hidden = was_mesh_visible && !view->pose.visible;
+     if (direct && active->mesh.image && (mesh_side || mesh_hidden))
+         pocket_scene_damage_region(&damage, active->mesh.image, NULL);
+-    if (direct && (!was_direct || active->present_dirty))
++    const bool toggled = mesh_hidden || (!was_mesh_visible && mesh_side);
++    const bool mesh_only = mesh_side && was_mesh_visible && was_direct && !active->present_dirty &&
++        !view->count && !view->draw_count && !view->label_count && view->ring < 0 &&
++        !view->rain && !view->diorama && !toggled;
++    if (direct && (!was_direct || active->present_dirty || toggled))
+         pocket_scene_damage_region(&damage, active->root, NULL);
+     if (direct && damage.x1 <= damage.x2 && damage.y1 <= damage.y2) {
+         const bool visible = lv_scr_act() == lv_obj_get_screen(active->root) &&
+             !sdgoods_app_shell_menu_is_open() && !sdgoods_power_is_suspended();
+-        active->present_dirty = !visible || !pocket_scene_present_view(&damage, paint_scene_band, active);
++        active->present_dirty = !visible || !(mesh_only && !layers_dirty
++            ? scene_mesh_present(&active->mesh)
++            : pocket_scene_present_view(&damage, paint_scene_band, active));
+         if (visible && active->present_dirty) lv_obj_invalidate(active->root);
+     }
+     if (mesh_side) {
+@@ -609,9 +654,15 @@
+             lv_obj_invalidate(active->mesh.image);
+             lv_refr_now(NULL);
+         }
+-#ifdef SAYCRAFT_VOICE_BENCH
++#if defined(SAYCRAFT_VOICE_BENCH) || defined(SAYCRAFT_RENDER_STATS)
+         measure_3d(active, start, parsed, rasterized, mesh_side);
+ #endif
++        if (mesh_side == JS_3D_SIDE && esp_timer_get_time() - start > 37000) {
++            if (++active->slow_frames >= 4) {
++                active->mesh.reduced_frames = 24;
++                active->slow_frames = 0;
++            }
++        } else active->slow_frames = 0;
+     }
+     if (effect != JS_EFFECT_NONE) active->effect = effect;
+     if (acted && effect != JS_REC_RECORD && effect != JS_REC_STOP && effect != JS_REC_PLAY)
+--- a/main/standby.c
++++ b/main/standby.c
+@@ -1,5 +1,6 @@
+ /* SPDX-License-Identifier: Apache-2.0 */
+ #include "standby.h"
++#include "pocket_scene.h"
+ #include "standby_gaze.h"
+ 
+ #include "esp_random.h"
+@@ -33,6 +34,7 @@
+ {
+     if (!timed) return;
+     lv_draw_ctx_t *ctx = lv_event_get_draw_ctx(event);
++    const bool pocket = pocket_scene_prepare();
+     lv_draw_line_dsc_t style;
+     lv_draw_line_dsc_init(&style);
+     style.round_start = true;
+@@ -43,7 +45,8 @@
+         style.width = major ? 3 : 2;
+         const lv_point_t from = radial(hour * 60, major ? 148 : 154);
+         const lv_point_t to = radial(hour * 60, 160);
+-        lv_draw_line(ctx, &style, &from, &to);
++        if (pocket) pocket_scene_line(ctx, &style, &from, &to);
++        else lv_draw_line(ctx, &style, &from, &to);
+     }
+     style.color = lv_color_hex(0xffb995);
+     style.width = 4;
+@@ -51,13 +54,15 @@
+         if (dial.marks[i] == UINT16_MAX) continue;
+         const lv_point_t from = radial(dial.marks[i], 151);
+         const lv_point_t to = radial(dial.marks[i], 165);
+-        lv_draw_line(ctx, &style, &from, &to);
++        if (pocket) pocket_scene_line(ctx, &style, &from, &to);
++        else lv_draw_line(ctx, &style, &from, &to);
+     }
+     if (dial.minute >= 0) {
+         style.color = lv_color_hex(0xb0f6e2);
+         style.width = 4;
+         const lv_point_t from = radial(dial.minute, 114), to = radial(dial.minute, 140);
+-        lv_draw_line(ctx, &style, &from, &to);
++        if (pocket) pocket_scene_line(ctx, &style, &from, &to);
++        else lv_draw_line(ctx, &style, &from, &to);
+     }
+ }
+ 
+@@ -80,7 +85,8 @@
+     style.bg_opa = LV_OPA_COVER;
+     for (int side = -1; side <= 1; side += 2) {
+         const lv_area_t bounds = eye_bounds(&eyes, side);
+-        lv_draw_rect(draw, &style, &bounds);
++        if (pocket_scene_prepare()) pocket_scene_rect(draw, &style, &bounds);
++        else lv_draw_rect(draw, &style, &bounds);
+     }
+ }
+ 
+--- a/main/orb/orb.h
++++ b/main/orb/orb.h
+@@ -121,6 +121,11 @@
+     const uint8_t *mask;
+ } orb_overlay_t;
+ 
++/** Paint the prepared orb without its caption into a clipped PocketJS surface. */
++void orb_fill_base(const orb_t *orb, uint16_t *out, int x1, int y, int x2, int rows, int stride);
++/** Borrow the current caption through the display callback. */
++const orb_overlay_t *orb_caption(const orb_t *orb, uint32_t *rgb);
++
+ /** Set a target tint while retaining the texture's shading and grain.
+  * @param rgb Tint as 0xRRGGBB.
+  * @param amount Blend in [0,1]; zero restores the original palette. Updates ease toward the target. */
+--- a/main/orb/orb.c
++++ b/main/orb/orb.c
+@@ -10,7 +10,7 @@
+ 
+ #define TEX_LOG2 6
+ #define TEX (1 << TEX_LOG2)   /* colour texture side; mirrored on lookup like GL_MIRRORED_REPEAT */
+-#define FLUID_N 36
++#define FLUID_N 24
+ #define FLUID_S (FLUID_N * FLUID_N)
+ #define EXT 1.04f
+ #define WALL 0.98f
+@@ -848,7 +848,7 @@
+         .vorticity = (3 + 26 * o->stir) * chaos,
+         .swirl = 1.2f * o->swirl,
+         .restore = (0.2f + (1 - o->stir) * 0.9f) * o->prm.restore,
+-        .iters = 8,
++        .iters = talking ? 4 : 6,
+     };
+     fl_step(o->fl, fminf(dt, 1.0f / 30.0f), &opts);
+ }
+@@ -1327,7 +1327,7 @@
+     status_rows(o, out, x1, y, x2, rows, x2 - x1);
+ }
+ 
+-void orb_fill_rows_paired_stride(const orb_t *o, uint16_t *out, int x1, int y, int x2, int rows,
++void orb_fill_base(const orb_t *o, uint16_t *out, int x1, int y, int x2, int rows,
+                                  int stride)
+ {
+     uint16_t *const start = out;
+@@ -1335,7 +1335,7 @@
+         const bool overlay = o->ov.opa && row + 1 >= o->ov.y && row < o->ov.y + o->ov.h;
+         if (row % 2 || row + 1 == y + rows || overlay) {
+             fill_row(o, out, x1, row++, x2, NULL);
+-            out += stride;
++            if (row < y + rows) out += stride;
+             continue;
+         }
+         const int inner_lo = o->inner_lo[row] > o->inner_lo[row + 1] ? o->inner_lo[row] : o->inner_lo[row + 1];
+@@ -1360,12 +1360,26 @@
+             }
+         }
+         row += 2;
+-        out += 2 * stride;
++        if (row < y + rows) out += 2 * stride;
+     }
+     eye_rows(o, start, x1, y, x2, rows, stride);
+-    status_rows(o, start, x1, y, x2, rows, stride);
++}
++
++const orb_overlay_t *orb_caption(const orb_t *o, uint32_t *rgb)
++{
++    const unsigned r = 127 + (int)(o->tint[0]*90);
++    const unsigned g = 127 + (int)(o->tint[1]*90);
++    const unsigned b = 127 + (int)(o->tint[2]*90);
++    *rgb = (r << 16) | (g << 8) | b;
++    return &o->status;
+ }
+ 
++void orb_fill_rows_paired_stride(const orb_t *o, uint16_t *out, int x1, int y, int x2, int rows, int stride)
++{
++    orb_fill_base(o, out, x1, y, x2, rows, stride);
++    status_rows(o, out, x1, y, x2, rows, stride);
++}
++
+ #ifdef SAYCRAFT_ORB_BENCH
+ void orb_fill_reference(const orb_t *o, uint16_t *out)
+ {

@@ -1,0 +1,7 @@
+# The main task runs the PocketJS display loop and cannot grow: FreeRTOS allocates task
+# stacks from internal RAM, and the app needs 32 KiB of it for its own worker
+# task, so a larger main stack makes that xTaskCreate fail with ESP_ERR_NO_MEM
+# and the app aborts during boot. Building a retained Ui costs about 33 KiB of
+# stack, so wide_stack.rs builds it on a one-shot task whose stack
+# lives in PSRAM instead.
+CONFIG_ESP_MAIN_TASK_STACK_SIZE=16384

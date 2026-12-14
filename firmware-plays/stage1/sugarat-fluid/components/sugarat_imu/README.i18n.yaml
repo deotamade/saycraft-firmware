@@ -1,0 +1,16 @@
+# Bilingual-pair consistency record for README.md (docs/i18n/README.md): per heading
+# section, a hash of its English and Chinese blocks outside code blocks and generated regions.
+# After editing either side, bring the other along and re-record with:
+#   pnpm run verify-translation-pairing --write firmware-plays/stage1/sugarat-fluid/components/sugarat_imu/README.md
+/sdgoods-imu:
+  en: 131739e6af88cb94
+  zh: 1e7fc358f314b6da
+/sdgoods-imu/readings-and-events:
+  en: d476d202638a2015
+  zh: 907ff483130d3e17
+/sdgoods-imu/shared-i2c-bus:
+  en: 4aa3db667439046d
+  zh: 0e1642556b62d39e
+/sdgoods-imu/verification-limits:
+  en: fe41d09a0fd6c393
+  zh: 0486ea4a28ebb50f

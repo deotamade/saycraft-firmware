@@ -1,0 +1,52 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<title>Sugarat · Cover</title>
+<style>
+body{margin:0;background:#111516;color:#f0f4f2;font:16px system-ui}
+main{max-width:390px;margin:auto;padding:26px 20px}
+h1{font-size:28px}p{color:#aabbb4}
+canvas{display:block;width:min(75vw,290px);aspect-ratio:1;border-radius:50%;margin:20px auto;background:#202a28}
+button{width:100%;margin-top:15px;padding:14px;border:0;border-radius:12px;background:#9affce;color:#10211b;font:600 17px system-ui}
+button:disabled{opacity:.45}
+</style>
+<main>
+  <h1>Upload a cover</h1>
+  <p>Choose a photo and preview the circular crop.</p>
+  <input type="file" accept="image/*" aria-label="Choose a cover photo">
+  <canvas width="360" height="360" aria-label="Circular cover preview"></canvas>
+  <button disabled>Set as cover</button>
+  <p role="status"></p>
+</main>
+<script>
+const token=location.hash.slice(1),input=document.querySelector('input'),canvas=document.querySelector('canvas'),
+      button=document.querySelector('button'),status=document.querySelector('[role=status]');
+let ready=false;
+input.onchange=async()=>{
+  ready=false;button.disabled=true;
+  if(!input.files.length)return;
+  const url=URL.createObjectURL(input.files[0]), image=new Image();
+  try{
+    image.src=url;await image.decode();
+    const n=Math.min(image.width,image.height);
+    canvas.getContext('2d').drawImage(image,(image.width-n)/2,(image.height-n)/2,n,n,0,0,360,360);
+    ready=true;button.disabled=!/^[a-f0-9]{32}$/.test(token);
+    status.textContent=button.disabled?'Scan the code shown on the badge.':'';
+  }catch{status.textContent='Could not open this photo.'}
+  finally{URL.revokeObjectURL(url)}
+};
+button.onclick=async()=>{
+  if(!ready)return;
+  button.disabled=true;input.disabled=true;status.textContent='Uploading…';
+  try{
+    const jpeg=await new Promise(resolve=>canvas.toBlob(resolve,'image/jpeg',.84));
+    if(!jpeg)throw Error();
+    const reply=await fetch('/cover',{method:'POST',body:jpeg,headers:{'X-Cover-Token':token}});
+    if(!reply.ok)throw Error();
+    status.textContent='Cover updated on the badge.';
+  }catch{status.textContent='Could not upload. Return to the badge and scan its current code.';
+    input.disabled=false;button.disabled=false}
+};
+</script>

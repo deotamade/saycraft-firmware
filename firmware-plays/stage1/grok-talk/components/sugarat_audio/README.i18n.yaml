@@ -1,0 +1,16 @@
+# Bilingual-pair consistency record for README.md (docs/i18n/README.md): per heading
+# section, a hash of its English and Chinese blocks outside code blocks and generated regions.
+# After editing either side, bring the other along and re-record with:
+#   pnpm run verify-translation-pairing --write firmware-plays/stage1/grok-talk/components/sugarat_audio/README.md
+/sdgoods-audio:
+  en: 8c30bd414ca614fe
+  zh: c89314fa6c991784
+/sdgoods-audio/operations:
+  en: 6addbd508e95103c
+  zh: ae33ce82ed36b42a
+/sdgoods-audio/streaming:
+  en: fa63eceb99a62407
+  zh: fbca2408ea54df28
+/sdgoods-audio/verification-limits:
+  en: 144e2dab8c245740
+  zh: ee8375cde2a89af7

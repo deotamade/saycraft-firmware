@@ -1,0 +1,42 @@
+# SPDX-License-Identifier: Apache-2.0
+cmake_minimum_required(VERSION 3.16)
+
+set(badge "${CMAKE_CURRENT_LIST_DIR}/../grok-talk/components")
+set(launcher "${CMAKE_CURRENT_LIST_DIR}/../../sugarat-launcher/components")
+set(EXTRA_COMPONENT_DIRS
+    "${badge}/sdgoods_board" "${badge}/sdgoods_launcher" "${badge}/lvgl"
+    "${badge}/jpegenc" "${badge}/sugarat_audio"
+    "${launcher}/sugarat_wifi" "${launcher}/sugarat_wifi_ui")
+set(SAYCRAFT_QUICKJS_COMPONENT_DIR "" CACHE PATH "Espressif QuickJS-NG v0.14.0 component directory")
+option(SAYCRAFT_JS_FIRMWARE "Build the JavaScript-only Saycraft firmware" OFF)
+option(SAYCRAFT_JS_TIMER_SMOKE "Exercise the sample JS scene after display initialization" OFF)
+set(SAYCRAFT_MINIMAX_REGION "intl" CACHE STRING "QuickJS MiniMax service region (cn or intl)")
+set_property(CACHE SAYCRAFT_MINIMAX_REGION PROPERTY STRINGS cn intl)
+if(NOT SAYCRAFT_MINIMAX_REGION MATCHES "^(cn|intl)$")
+    message(FATAL_ERROR "SAYCRAFT_MINIMAX_REGION must be cn or intl")
+endif()
+if(NOT SAYCRAFT_JS_FIRMWARE AND SAYCRAFT_MINIMAX_REGION STREQUAL "cn")
+    message(FATAL_ERROR "Select cn only for QuickJS. The Lua firmware already uses MiniMax China.")
+endif()
+set(COMPONENTS main)
+if(SAYCRAFT_JS_FIRMWARE)
+    if(NOT IS_DIRECTORY "${SAYCRAFT_QUICKJS_COMPONENT_DIR}" OR
+       NOT EXISTS "${SAYCRAFT_QUICKJS_COMPONENT_DIR}/quickjs-ng/quickjs.h")
+        message(FATAL_ERROR "QuickJS firmware requires the extracted Espressif QuickJS-NG 0.14.0 component directory")
+    endif()
+    get_filename_component(quickjs_path "${SAYCRAFT_QUICKJS_COMPONENT_DIR}" ABSOLUTE)
+    get_filename_component(quickjs_component "${quickjs_path}" NAME)
+    list(APPEND EXTRA_COMPONENT_DIRS "${quickjs_path}" "${CMAKE_CURRENT_LIST_DIR}/../sugarat-fluid/components/sugarat_imu")
+    list(APPEND COMPONENTS "${quickjs_component}")
+elseif(SAYCRAFT_QUICKJS_COMPONENT_DIR OR SAYCRAFT_JS_TIMER_SMOKE)
+    message(FATAL_ERROR "QuickJS options require SAYCRAFT_JS_FIRMWARE=ON. Choose tools/build.sh lua or tools/build.sh quickjs.")
+endif()
+
+include($ENV{IDF_PATH}/tools/cmake/project.cmake)
+if(SAYCRAFT_JS_FIRMWARE)
+    idf_build_set_property(SAYCRAFT_QUICKJS_COMPONENT "${quickjs_component}")
+    idf_build_set_property(EXTRA_COMPONENT_EXCLUDE_DIRS "${CMAKE_CURRENT_LIST_DIR}/components/lua" APPEND)
+    project(saycraft_quickjs VERSION 1.0.0)
+else()
+    project(saycraft_agent VERSION 0.1.0)
+endif()
